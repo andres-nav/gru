@@ -603,6 +603,11 @@ fn uncore_limits_cover_their_domains_and_restore_writes_every_value() {
     let before = snapshot(&f.sys).unwrap();
     assert_eq!(before["cpu.uncore"]["uncore00/max"], "2000000");
     assert_eq!(before["cpu.uncore"].len(), 6);
+    // A restore that changes no uncore value writes none.
+    apply(&f.sys, &f.state, &stable()).unwrap();
+    restore(&f.sys, &f.state).unwrap();
+    let min = u.join("package_00_die_00/min_freq_khz");
+    assert!(text(&min).ends_with('\n'), "rewritten"); // put() ends a file with a newline, minion doesn't
     for (p, why) in [
         (
             json!({"cpu.uncore": {"uncore00/max": "2500000"}}),
@@ -654,7 +659,6 @@ fn uncore_limits_cover_their_domains_and_restore_writes_every_value() {
         .unwrap()
         .insert("uncore01/min".into(), "1000000".into());
     assert_eq!(snapshot(&f.sys).unwrap(), want);
-    // put() ends a file with a newline, minion's writes don't.
     for e in ["package_00_die_00/min", "uncore00/min", "uncore01/min"] {
         let file = u.join(e.replace("/min", "/min_freq_khz"));
         assert!(!text(&file).ends_with('\n'), "{e} was not written again");
