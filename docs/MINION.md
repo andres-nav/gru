@@ -57,8 +57,9 @@ Values are per object, so CPUs that differ are restored exactly, where `slot.sh`
 Settings are written in a fixed order, a setting before those whose valid range it defines, and
 restored in the same order, not the reverse, which breaks such dependencies
 ([RESEARCH.md](RESEARCH.md#2-linux-mechanisms)). Where one write changes other objects (a TPMI
-uncore package entry sets its domains), the profile's value counts for them too, and restore
-writes every value of that setting again, in order, so none is left where the other write put it.
+uncore package entry sets its domains), the profile's value counts for them too, and a restore
+that changes one writes every value of that setting again, in order, so none is left where the
+other write put it.
 A value that can't be read back (locked GPU clocks) is taken from the journal: what minion last
 set.
 

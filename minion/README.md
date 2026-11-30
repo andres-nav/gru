@@ -34,8 +34,8 @@ What the kernel would refuse or override is refused up front:
 - `cpu.uncore` keeps min ≤ max per entry like `cpu.freq`, and writes package entries before the
   domains, both ways. With TPMI a package entry's value goes to every domain of that package, and
   a domain can't go beyond its package's last written value: a profile's package value counts as
-  its domains' too (queue.json's resolved profiles list them), and restore writes every saved
-  uncore value again, packages first, so the domains end where they were.
+  its domains' too (queue.json's resolved profiles list them), and a restore that changes any
+  uncore value writes every saved one again, packages first, so the domains end where they were.
 - RAPL rounds a power limit to its power unit (often 1/8 W) and a window to its own steps
   (2^Y·(1+F/4) time units), so a value it doesn't take exactly fails the read-back: use values a
   snapshot shows. A limit the BIOS locked fails its write (`EACCES`).

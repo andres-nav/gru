@@ -51,8 +51,9 @@ pub fn apply(j: &mut Journal, sys: &Path, profile: &State) -> Result<(), String>
 
 /// Puts back every saved value and closes the open journal. An object that
 /// differs from both its saved and its last applied value was changed by someone
-/// else: it is kept and returned as a conflict. A coupled setting gets every
-/// value written again, someone else's too, since one write can change others.
+/// else: it is kept and returned as a conflict. If a coupled setting changed,
+/// every value of it is written again, someone else's too, since one write can
+/// change others.
 pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
     let saved = state_of(&j.lines, "saved")?;
     let applied = ours(&j.lines)?;
@@ -60,7 +61,7 @@ pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
     let mut conflicts = vec![];
     for s in SETTINGS {
         let id = s.id();
-        let mut back = Values::new();
+        let (mut back, mut all) = (Values::new(), Values::new());
         for (obj, old) in saved.get(id).into_iter().flatten() {
             let cur = now.get(id).and_then(|v| v.get(obj));
             let ours = applied
@@ -70,12 +71,15 @@ pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
             if theirs {
                 conflicts.push(json!({"setting": id, "object": obj, "saved": old, "now": cur}));
             }
-            let keep = if theirs { cur } else { Some(old) };
-            if let Some(keep) = keep
-                && (cur != Some(keep) || s.coupled())
-            {
-                back.insert(obj.clone(), keep.clone());
+            if let Some(keep) = if theirs { cur } else { Some(old) } {
+                if cur != Some(keep) {
+                    back.insert(obj.clone(), keep.clone());
+                }
+                all.insert(obj.clone(), keep.clone());
             }
+        }
+        if s.coupled() && !back.is_empty() {
+            back = all;
         }
         s.apply(sys, &back)?;
     }

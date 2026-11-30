@@ -65,8 +65,8 @@ pub trait Setting {
         Values::new()
     }
 
-    /// Whether a write to one object can change others: then restore writes
-    /// every value again, in order, not only the changed ones.
+    /// Whether a write to one object can change others: then a restore that
+    /// changes any of them writes every value again, in order.
     fn coupled(&self) -> bool {
         false
     }
