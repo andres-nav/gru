@@ -8,18 +8,22 @@ use crate::settings::{self, SETTINGS, State, Values};
 /// Applies a profile. The first apply of a journal saves the full state first.
 pub fn apply(j: &mut Journal, sys: &Path, profile: &State) -> Result<(), String> {
     settings::validate(sys, profile)?;
-    let before = settings::snapshot(sys)?;
+    let ours = ours(&j.lines)?;
+    let before = current(sys, ours.as_ref())?;
     if last(&j.lines, "saved").is_none() {
         j.append(json!({"t": "saved", "state": before}))?;
     }
-    let ours = ours(&j.lines)?;
     j.append(json!({"t": "apply", "profile": profile}))?;
     for s in SETTINGS {
         if let Some(want) = profile.get(s.id()) {
             s.apply(sys, want)?;
         }
     }
-    let mut applied = settings::snapshot(sys)?;
+    let mut now_ours = ours.clone().unwrap_or_default();
+    for (id, want) in profile {
+        now_ours.entry(id.clone()).or_default().extend(want.clone());
+    }
+    let mut applied = current(sys, Some(&now_ours))?;
     // An object the profile leaves alone that changed since the last apply was
     // changed by someone else: keep expecting its earlier value, so restore keeps it.
     if let Some(ours) = &ours {
@@ -47,11 +51,12 @@ pub fn apply(j: &mut Journal, sys: &Path, profile: &State) -> Result<(), String>
 
 /// Puts back every saved value and closes the open journal. An object that
 /// differs from both its saved and its last applied value was changed by someone
-/// else: it is kept and returned as a conflict.
+/// else: it is kept and returned as a conflict. A coupled setting gets every
+/// value written again, someone else's too, since one write can change others.
 pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
     let saved = state_of(&j.lines, "saved")?;
     let applied = ours(&j.lines)?;
-    let now = settings::snapshot(sys)?;
+    let now = current(sys, applied.as_ref())?;
     let mut conflicts = vec![];
     for s in SETTINGS {
         let id = s.id();
@@ -61,13 +66,15 @@ pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
             let ours = applied
                 .as_ref()
                 .is_none_or(|a| a.get(id).and_then(|v| v.get(obj)) == cur);
-            if cur == Some(old) {
-                continue;
-            }
-            if cur.is_some() && ours {
-                back.insert(obj.clone(), old.clone());
-            } else {
+            let theirs = cur.is_none() || (cur != Some(old) && !ours);
+            if theirs {
                 conflicts.push(json!({"setting": id, "object": obj, "saved": old, "now": cur}));
+            }
+            let keep = if theirs { cur } else { Some(old) };
+            if let Some(keep) = keep
+                && (cur != Some(keep) || s.coupled())
+            {
+                back.insert(obj.clone(), keep.clone());
             }
         }
         s.apply(sys, &back)?;
@@ -75,6 +82,28 @@ pub fn restore(j: &mut Journal, sys: &Path) -> Result<Vec<Value>, String> {
     j.append(json!({"t": "restored", "conflicts": conflicts}))?;
     j.close()?;
     Ok(conflicts)
+}
+
+/// The settings now. What can't be read back (locked GPU clocks) is taken as
+/// ours says, or as "unknown" after an apply that died before its read-back.
+fn current(sys: &Path, ours: Option<&State>) -> Result<State, String> {
+    let mut now = settings::snapshot(sys)?;
+    for (id, values) in &mut now {
+        for (obj, v) in values.iter_mut() {
+            if settings::readable(id, obj) {
+                continue;
+            }
+            match ours {
+                Some(o) => {
+                    if let Some(was) = o.get(id).and_then(|o| o.get(obj)) {
+                        *v = was.clone();
+                    }
+                }
+                None => *v = "unknown".into(),
+            }
+        }
+    }
+    Ok(now)
 }
 
 /// The state minion last left: saved if nothing was written, else the last

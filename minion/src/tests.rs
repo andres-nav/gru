@@ -293,6 +293,80 @@ fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
 
+fn values(pairs: &[(&str, &str)]) -> Values {
+    pairs
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+/// Intel uncore frequency as TPMI shows it: package 0's entry and two of its domains.
+fn uncore(f: &Fake) -> PathBuf {
+    let u = f.file("intel_uncore_frequency");
+    for (e, max) in [
+        ("package_00_die_00", "2400000"),
+        ("uncore00", "2000000"),
+        ("uncore01", "2400000"),
+    ] {
+        let d = u.join(e);
+        for (name, v) in [("initial_min", "800000"), ("initial_max", "2400000")] {
+            put(&d.join(format!("{name}_freq_khz")), v);
+        }
+        put(&d.join("min_freq_khz"), "800000");
+        put(&d.join("max_freq_khz"), max);
+        if e.starts_with("uncore") {
+            put(&d.join("package_id"), "0");
+        }
+    }
+    u
+}
+
+/// Package 0's RAPL zone with its long-term limit, and the zones that are no
+/// setting's objects: a subzone, psys and the MMIO copy of package 0.
+fn rapl_limits(f: &Fake) -> PathBuf {
+    let zones = [
+        ("intel-rapl:0", "package-0"),
+        ("intel-rapl:0:0", "core"),
+        ("intel-rapl:1", "psys"),
+        ("intel-rapl-mmio:0", "package-0"),
+    ];
+    for (id, name) in zones {
+        let d = f.zone(id, name, 0, 1 << 32, Some(150_000_000));
+        let d = d.parent().unwrap();
+        put(&d.join("constraint_0_name"), "long_term");
+        put(&d.join("constraint_0_time_window_us"), "999424");
+        put(&d.join("constraint_0_max_power_uw"), "205000000");
+        put(&d.join("constraint_1_name"), "short_term");
+        put(&d.join("constraint_1_power_limit_uw"), "250000000");
+    }
+    f.sys.join("class/powercap/intel-rapl:0")
+}
+
+/// GPU 0 behind a copy of test/nvidia-smi beside the fake sysfs, with
+/// persistence mode as given. Returns the stand-in's dir.
+fn gpu(f: &Fake, persistence: &str) -> PathBuf {
+    let bin = f.root.join("usr/bin");
+    let g = bin.join("gpus/0");
+    for (k, v) in [
+        ("persistence", persistence),
+        ("power", "72.00"),
+        ("min", "40.00"),
+        ("max", "72.00"),
+        ("clocks", "2040\n1410\n210"),
+        ("locked", "default"),
+    ] {
+        put(&g.join(k), v);
+    }
+    let smi = bin.join("nvidia-smi");
+    fs::write(&smi, include_str!("../../test/nvidia-smi")).unwrap();
+    fs::set_permissions(&smi, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
 #[test]
 fn apply_then_restore_gives_the_original() {
     let f = Fake::new("roundtrip");
@@ -523,6 +597,220 @@ fn a_queue_holds_epp_at_what_the_performance_governor_forces() {
 }
 
 #[test]
+fn uncore_limits_cover_their_domains_and_restore_writes_every_value() {
+    let f = Fake::new("uncore");
+    let u = uncore(&f);
+    let before = snapshot(&f.sys).unwrap();
+    assert_eq!(before["cpu.uncore"]["uncore00/max"], "2000000");
+    assert_eq!(before["cpu.uncore"].len(), 6);
+    for (p, why) in [
+        (
+            json!({"cpu.uncore": {"uncore00/max": "2500000"}}),
+            "is not allowed",
+        ), // above initial_max_freq_khz
+        (
+            json!({"cpu.uncore": {"uncore00/max": "2050000"}}),
+            "is not allowed",
+        ), // not a 100 MHz step
+        (
+            json!({"cpu.uncore": {"package_00_die_00/min": "2200000", "package_00_die_00/max": "2000000"}}),
+            "package_00_die_00/min 2200000 is above max 2000000",
+        ),
+        (
+            json!({"cpu.uncore": {"package_00_die_00/min": "2200000"}}),
+            "uncore00/min 2200000 is above max 2000000",
+        ), // the package's min goes to its domains
+    ] {
+        refused(apply(&f.sys, &f.state, &profile(p)), why);
+    }
+    assert_eq!(snapshot(&f.sys).unwrap(), before);
+
+    // A package's value covers its domains, so a queue holds those too.
+    let p = profile(json!({"cpu.uncore": {"package_00_die_00/max": "1800000"}}));
+    let all = crate::settings::expand(&f.sys, &p);
+    let max = |e: &str| (format!("{e}/max"), "1800000".to_string());
+    let want: Values = ["package_00_die_00", "uncore00", "uncore01"]
+        .map(max)
+        .into();
+    assert_eq!(all["cpu.uncore"], want);
+    apply(&f.sys, &f.state, &all).unwrap();
+    assert_eq!(
+        snapshot(&f.sys).unwrap()["cpu.uncore"]["uncore00/max"],
+        "1800000"
+    );
+
+    // With TPMI, restoring the package's max would raise uncore00's to it, so
+    // restore writes every value again, packages first, someone else's too.
+    put(&u.join("uncore01/min_freq_khz"), "1000000"); // someone else
+    let conflicts = restore(&f.sys, &f.state).unwrap();
+    assert_eq!(
+        conflicts,
+        [
+            json!({"setting": "cpu.uncore", "object": "uncore01/min", "saved": "800000", "now": "1000000"})
+        ]
+    );
+    let mut want = before;
+    want.get_mut("cpu.uncore")
+        .unwrap()
+        .insert("uncore01/min".into(), "1000000".into());
+    assert_eq!(snapshot(&f.sys).unwrap(), want);
+    // put() ends a file with a newline, minion's writes don't.
+    for e in ["package_00_die_00/min", "uncore00/min", "uncore01/min"] {
+        let file = u.join(e.replace("/min", "/min_freq_khz"));
+        assert!(!text(&file).ends_with('\n'), "{e} was not written again");
+    }
+    assert!(text(&f.file("cpu0/cpuidle/state0/disable")).ends_with('\n'));
+
+    // Per entry, min and max move so that min <= max at every step.
+    let now = values(&[("uncore00/min", "800000"), ("uncore00/max", "2000000")]);
+    let up = values(&[("uncore00/min", "2200000"), ("uncore00/max", "2400000")]);
+    let order = crate::settings::freq_order(&up, &now);
+    assert_eq!(order[0].0, "uncore00/max");
+}
+
+#[test]
+fn rapl_limits_are_the_package_zones_long_term_ones_only() {
+    let f = Fake::new("rapl-limit");
+    let z = rapl_limits(&f);
+    let before = snapshot(&f.sys).unwrap();
+    assert_eq!(
+        before["rapl.limit"],
+        values(&[
+            ("package-0/power", "150000000"),
+            ("package-0/window", "999424")
+        ])
+    );
+    for (p, why) in [
+        (
+            json!({"rapl.limit": {"psys/power": "100000000"}}),
+            "no such object",
+        ), // the platform's limit, shared by everything on the machine
+        (
+            json!({"rapl.limit": {"core/power": "100000000"}}),
+            "no such object",
+        ),
+        (
+            json!({"rapl.limit": {"package-0/power": "205000001"}}),
+            "is not allowed",
+        ), // above constraint_0_max_power_uw
+        (
+            json!({"rapl.limit": {"package-0/power": "0"}}),
+            "is not allowed",
+        ),
+        (
+            json!({"rapl.limit": {"package-0/window": "-1"}}),
+            "is not allowed",
+        ),
+    ] {
+        refused(apply(&f.sys, &f.state, &profile(p)), why);
+    }
+    let p = json!({"rapl.limit": {"package-0/power": "100000000", "package-0/window": "1998848"}});
+    apply(&f.sys, &f.state, &profile(p)).unwrap();
+    assert_eq!(text(&z.join("constraint_0_power_limit_uw")), "100000000");
+    assert_eq!(text(&z.join("constraint_1_power_limit_uw")), "250000000\n");
+    let psys = f
+        .sys
+        .join("class/powercap/intel-rapl:1/constraint_0_power_limit_uw");
+    assert_eq!(text(&psys), "150000000\n");
+    restore(&f.sys, &f.state).unwrap();
+    assert_eq!(snapshot(&f.sys).unwrap(), before);
+}
+
+#[test]
+fn gpu_settings_go_through_nvidia_smi_and_clocks_restore_to_default() {
+    let f = Fake::new("gpu");
+    assert!(snapshot(&f.sys).unwrap()["gpu"].is_empty()); // no nvidia-smi, no call
+    refused(
+        apply(
+            &f.sys,
+            &f.state,
+            &profile(json!({"gpu": {"gpu0/power": "60.00"}})),
+        ),
+        "gpu gpu0/power: no such object",
+    );
+    let bin = gpu(&f, "Enabled");
+    let before = snapshot(&f.sys).unwrap();
+    assert_eq!(
+        before["gpu"],
+        values(&[("gpu0/clocks", "default"), ("gpu0/power", "72.00")])
+    );
+    for (p, why) in [
+        (json!({"gpu": {"gpu0/power": "80.00"}}), "is not allowed"), // above power.max_limit
+        (json!({"gpu": {"gpu0/power": "60"}}), "is not allowed"),    // not as nvidia-smi shows it
+        (json!({"gpu": {"gpu0/power": "-1.00"}}), "is not allowed"),
+        (json!({"gpu": {"gpu0/clocks": "3000"}}), "is not allowed"), // above the supported clocks
+        (
+            json!({"gpu": {"gpu0/clocks": "1410,1410"}}),
+            "is not allowed",
+        ),
+        (json!({"gpu": {"gpu1/power": "60.00"}}), "no such object"),
+        (json!({"gpu": {"gpu0/memory": "1"}}), "no such object"),
+    ] {
+        refused(apply(&f.sys, &f.state, &profile(p)), why);
+    }
+    let p = profile(json!({"gpu": {"gpu0/power": "60.00", "gpu0/clocks": "1410"}}));
+    apply(&f.sys, &f.state, &p).unwrap();
+    assert_eq!(text(&bin.join("gpus/0/power")), "60.00\n");
+    assert_eq!(text(&bin.join("gpus/0/locked")), "1410,1410\n");
+    restore(&f.sys, &f.state).unwrap();
+    assert_eq!(snapshot(&f.sys).unwrap(), before);
+    assert_eq!(text(&bin.join("gpus/0/locked")), "default\n");
+    let calls = text(&bin.join("calls"));
+    for c in [
+        "-i 0 -pl 60.00",
+        "-i 0 -lgc 1410,1410",
+        "-i 0 -pl 72.00",
+        "-i 0 -rgc",
+    ] {
+        assert!(calls.contains(c), "no call {c:?} in {calls}");
+    }
+    assert!(
+        calls.lines().all(|l| l.starts_with("- ")),
+        "an environment: {calls}"
+    );
+
+    // Without persistence mode the driver would drop the setting; an
+    // nvidia-smi others can write is never run.
+    put(&bin.join("gpus/0/persistence"), "Disabled");
+    refused(apply(&f.sys, &f.state, &p), "persistence mode is off");
+    put(&bin.join("gpus/0/persistence"), "Enabled");
+    let smi = bin.join("nvidia-smi");
+    fs::set_permissions(&smi, fs::Permissions::from_mode(0o757)).unwrap();
+    refused(apply(&f.sys, &f.state, &p), "others can write it");
+    assert!(snapshot(&f.sys).unwrap()["gpu"].is_empty());
+    assert!(!f.journal().exists());
+}
+
+#[test]
+fn locked_gpu_clocks_need_no_read_back_and_a_crash_resets_them() {
+    let _serial = serial();
+    let f = Fake::new("gpu-queue");
+    let bin = gpu(&f, "Enabled");
+    let (code, dir) = f.queue(json!({
+        "name": "gpu", "reps": 2, "workloads": {"w": {"cmd": ["true"]}},
+        "profiles": {"base": {}, "locked": {"gpu": {"gpu0/clocks": "1410"}}},
+    }));
+    assert_eq!(code, 0);
+    assert!(!kinds(&dir).contains(&"drift".into()), "{:?}", kinds(&dir));
+    assert_eq!(text(&bin.join("gpus/0/locked")), "default\n");
+    let calls = text(&bin.join("calls"));
+    assert!(calls.contains("-lgc 1410,1410"));
+
+    // A crash after the lock, before its read-back: restore unlocks.
+    let saved = snapshot(&f.sys).unwrap();
+    let lines = [
+        json!({"t": "saved", "state": saved}),
+        json!({"t": "apply", "profile": {"gpu": {"gpu0/clocks": "1410"}}}),
+    ];
+    fs::create_dir_all(&f.state).unwrap();
+    let text_ = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+    fs::write(f.journal(), text_).unwrap();
+    put(&bin.join("gpus/0/locked"), "1410,1410");
+    assert!(restore(&f.sys, &f.state).unwrap().is_empty());
+    assert_eq!(text(&bin.join("gpus/0/locked")), "default\n");
+}
+
+#[test]
 fn missing_turbo_is_skipped() {
     let f = Fake::new("no-turbo");
     fs::remove_dir_all(f.file("intel_pstate")).unwrap();
@@ -576,7 +864,10 @@ fn snapshot_of_the_real_sysfs() {
             "cpu.freq",
             "cpu.governor",
             "cpu.idle.disable",
-            "cpu.turbo"
+            "cpu.turbo",
+            "cpu.uncore",
+            "gpu",
+            "rapl.limit"
         ]
     );
 }

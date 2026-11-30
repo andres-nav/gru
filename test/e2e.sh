@@ -37,9 +37,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The fake machine: two CPUs with a governor, frequency limits, turbo and idle states, one RAPL zone.
+# The fake machine: two CPUs with a governor, frequency limits, turbo and idle states; TPMI
+# uncore entries (package 0 and two domains); a RAPL package zone with its limits and a psys
+# zone; and one GPU behind test/nvidia-smi, beside the sysfs tree as /usr/bin is beside /sys.
 sys=$T/sys cpu=$T/sys/devices/system/cpu rapl=$T/sys/class/powercap/intel-rapl:0
-gov=$cpu/cpufreq/policy0/scaling_governor
+gov=$cpu/cpufreq/policy0/scaling_governor gpu=$T/usr/bin/gpus/0
 put() { mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"; }
 for c in 0 1; do
   put "$cpu/cpufreq/policy$c/scaling_governor" powersave
@@ -53,8 +55,29 @@ put "$cpu/intel_pstate/no_turbo" 0
 put "$rapl/name" package-0
 put "$rapl/energy_uj" 1000000
 put "$rapl/max_energy_range_uj" 262143328850
-put "$rapl/constraint_0_max_power_uw" 150000000
-cp -r "$sys/devices" "$T/sys.orig"
+for z in intel-rapl:0:package-0 intel-rapl:1:psys; do
+  d=$sys/class/powercap/${z%:*}
+  put "$d/name" "${z##*:}"
+  put "$d/constraint_0_name" long_term
+  put "$d/constraint_0_power_limit_uw" 125000000
+  put "$d/constraint_0_time_window_us" 999424
+  put "$d/constraint_0_max_power_uw" 150000000
+done
+for e in package_00_die_00 uncore00 uncore01; do
+  for f in initial_min:800000 initial_max:2400000 min:800000 max:2400000; do
+    put "$cpu/intel_uncore_frequency/$e/${f%:*}_freq_khz" "${f#*:}"
+  done
+done
+put "$cpu/intel_uncore_frequency/uncore00/max_freq_khz" 2000000
+put "$cpu/intel_uncore_frequency/uncore00/package_id" 0
+put "$cpu/intel_uncore_frequency/uncore01/package_id" 0
+mkdir -p "$gpu"
+for f in persistence:Enabled power:72.00 min:40.00 max:72.00 locked:default; do
+  printf '%s\n' "${f#*:}" > "$gpu/${f%:*}"
+done
+printf '2040\n1410\n210\n' > "$gpu/clocks"
+cp "$root/test/nvidia-smi" "$T/usr/bin/"
+cp -r "$sys" "$T/sys.orig" && cp -r "$T/usr/bin/gpus" "$T/gpus.orig"
 
 # The project: a queue task on the fake machine, whose leftovers the always hook reaps.
 R="--sysfs $sys --state-dir $T/runner --lock $T/lock --lib $lib"
@@ -79,9 +102,14 @@ cat > "$T/proj/.gru.json" << EOF
   }}
 }
 EOF
-# ok prints the governor it runs under and uses 2 J of the fake RAPL zone.
+# ok prints the governor, uncore maximum and GPU power limit it runs under and uses 2 J of
+# the fake RAPL zone.
 cat > "$T/proj/work/ok.sh" << EOF
 cat $gov
+echo
+cat $cpu/intel_uncore_frequency/uncore01/max_freq_khz
+echo
+cat $gpu/power
 echo \$((\$(cat $rapl/energy_uj) + 2000000)) > $rapl/energy_uj
 EOF
 echo results/ > "$T/proj/.gitignore"
@@ -91,7 +119,9 @@ git -C "$T/proj" init -q && git -C "$T/proj" add -A &&
 BASE='"base": {}'
 PERF='"perf": {"cpu.governor": {"policy0": "performance", "policy1": "performance"},
   "cpu.turbo": {"no_turbo": "1"}, "cpu.freq": {"policy0/max": "2000000"},
-  "cpu.idle.disable": {"cpu0/state2": "1"}}'
+  "cpu.idle.disable": {"cpu0/state2": "1"}, "cpu.uncore": {"package_00_die_00/max": "1800000"},
+  "rapl.limit": {"package-0/power": "100000000", "package-0/window": "1998848"},
+  "gpu": {"gpu0/power": "60.00", "gpu0/clocks": "1410"}}'
 OK='"ok": {"cmd": ["sh", "work/ok.sh"]}'
 FAIL='"fail": {"cmd": ["sh", "-c", "echo boom >&2; exit 3"]}'
 
@@ -142,8 +172,8 @@ queue_ok() {
   for r in "$d"/runs/*; do
     for k in '"time":{' '"rapl":{' '"noise":{"cgroups_usec":{' '"drift":false'; do has "$r/run.json" "$k"; done
     case $r in
-      *-ok-perf-*) grep -qx performance "$r/stdout" || fail "$r: not under its profile" ;;
-      *-ok-base-*) grep -qx powersave "$r/stdout" || fail "$r: not under its profile" ;;
+      *-ok-perf-*) tr '\n' ' ' < "$r/stdout" | grep -qx 'performance 1800000 60.00 ' || fail "$r: not under its profile" ;;
+      *-ok-base-*) tr '\n' ' ' < "$r/stdout" | grep -qx 'powersave 2400000 72.00 ' || fail "$r: not under its profile" ;;
     esac
     case $r in *-ok-*) has "$r/run.json" '"joules":2.0' ;; esac
   done
@@ -164,7 +194,9 @@ notified() {
 # closed, lock free.
 machine_clean() {
   wait_for 10 no_serve
-  diff -r "$T/sys.orig" "$sys/devices" || fail "settings not restored"
+  diff -r -x energy_uj "$T/sys.orig" "$sys" || fail "settings not restored"
+  diff -r "$T/gpus.orig" "$T/usr/bin/gpus" || fail "GPU settings not restored"
+  ! grep -v '^- ' "$T/usr/bin/calls" || fail "nvidia-smi ran with an environment"
   [ ! -e "$T/runner/journal.jsonl" ] || fail "journal still open"
   flock -n "$T/lock" true || fail "queue lock still held"
 }

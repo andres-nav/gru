@@ -26,12 +26,12 @@ attributing energy to tenants or processes, a benchmark framework, dashboards, a
 
 | Part | Built | Planned |
 |---|---|---|
-| Settings | `cpu.governor`, `cpu.epp`, `cpu.turbo`, `cpu.freq` (min and max), `cpu.idle.disable` | [more settings](#more-settings), [host profile](#host-profile-and-boot-only-checks) |
+| Settings | `cpu.governor`, `cpu.epp`, `cpu.turbo`, `cpu.freq` (min and max), `cpu.idle.disable`, `cpu.uncore` (min and max, TPMI domains too), `rapl.limit` (packages' long-term limit and window), `gpu` (power limit and locked clocks, through nvidia-smi) | [more settings](#more-settings), [host profile](#host-profile-and-boot-only-checks), [GPU persistence, ECC and MIG](#gpus-and-devices) |
 | Verbs | `snapshot`, `restore`, `run`, `queue`, `reap`, and `serve` (root's side) | `scope`, `msr`, `hold`, `abandon`, `queue --resume` |
 | Meters | `time`, `rapl`, `cmd`, and a basic noise record (interrupts, softirqs, context switches, other cgroups' CPU time, logins, load) | [more meters and noise](#meters-and-noise-record) |
 | Queue | randomized interleaved rounds under the queue lock, with reap, events and notify; the settle and a basic thermal wait (one baseline per queue) | [queue features](#queue-features), [tighter window](#tighter-window), [isolation](#isolation) |
 | Restore | the fsynced journal, keeping what someone else changed; serve restores when its queue dies | the [boot unit](#boot-unit) |
-| Tested | queues through gru on a fake sysfs (`make e2e`) | real sysfs writes, RAPL, sudo and ssh |
+| Tested | queues through gru on a fake sysfs and a fake nvidia-smi (`make e2e`) | real sysfs writes, RAPL, nvidia-smi, sudo and ssh |
 
 ### Stay out of the measured window
 
@@ -56,14 +56,31 @@ found under the sysfs root, so a name from the caller is only a key and never be
 Values are per object, so CPUs that differ are restored exactly, where `slot.sh` has to refuse.
 Settings are written in a fixed order, a setting before those whose valid range it defines, and
 restored in the same order, not the reverse, which breaks such dependencies
-([RESEARCH.md](RESEARCH.md#2-linux-mechanisms)).
+([RESEARCH.md](RESEARCH.md#2-linux-mechanisms)). Where one write changes other objects (a TPMI
+uncore package entry sets its domains), the profile's value counts for them too, and restore
+writes every value of that setting again, in order, so none is left where the other write put it.
+A value that can't be read back (locked GPU clocks) is taken from the journal: what minion last
+set.
 
 Only `minion serve` writes settings: one root process per queue, which restores when its pipe
 closes, so also when the queue dies. That is GEOPM Service's rule (save before the first write,
 restore when the client is gone) with a pipe for the session. Root never runs user code, reads
-user files or kills: serve reads only its pipe, `/sys` and its journal. As root the binary refuses
-the path options and the verbs `run`, `queue` and `reap`, and sudo allows only the root-owned
-copies that `gru setup` installs ([details](../minion/README.md#root)).
+user files or kills: serve reads only its pipe, `/sys` and its journal, and runs only the
+system's nvidia-smi. As root the binary refuses the path options and the verbs `run`, `queue` and
+`reap`, and sudo allows only the root-owned copies that `gru setup` installs
+([details](../minion/README.md#root)).
+
+GPU settings go through `/usr/bin/nvidia-smi` (`-pl`, `-lgc`, `-rgc`), not NVML. minion is a
+static musl build, so gru can upload one file that runs on any Linux, and musl's static `dlopen`
+only fails ("Dynamic loading not supported"); NVML ships only as the driver's shared library, of
+the driver's own version, so using it would mean a dynamic glibc build per host
+([RESEARCH.md](RESEARCH.md#2-linux-mechanisms)). nvidia-smi is NVIDIA's own tool over NVML,
+installed with the driver, and what the experiments ran as root before (`kvm-grid`). Running it
+as root is not running user code: the path is fixed, serve runs it only if root owns it and
+nobody else can write it, in `/` with an empty environment, and only with a GPU index and a
+number checked against that GPU's own limits (`power.min_limit` to `power.max_limit`, the
+supported graphics clocks), or `-rgc`. A hung nvidia-smi is killed after 30 s, the one process
+serve ever kills, its own child. The cost is a fork per snapshot on GPU hosts, between runs.
 
 ### Journal
 
@@ -137,7 +154,7 @@ Phase 5.
 
 ### More settings
 
-Phase 5. Driver mode, SMT, EPB, perf limits, uncore frequency, RAPL limits and group read of
+Phase 5. Driver mode, SMT, EPB, perf limits, RAPL's short-term limit and group read of
 `energy_uj`, kernel knobs (NMI watchdog, KSM, THP, `vm/stat_interval`, NUMA balancing),
 `AllowedCPUs` of top-level units, IRQ affinity, movable kernel threads, the workqueue mask, and
 guards (irqbalance, tuned, thermald, listed timers).
@@ -191,7 +208,8 @@ window.
 - `rapl` reads each zone from a slow timer, often enough to correct runs of any length for wraps
   (today a run that may have wrapped a counter twice gets no joules for it), and sums one zone per
   package, since zones overlap.
-- `nvml`: total energy per GPU, one session per queue through `dlopen`.
+- `nvml`: total energy per GPU, one session per queue. The static build can't `dlopen` NVML
+  ([why](#settings-and-root)), so this needs a dynamic build for GPU hosts or a small helper.
 - `wall`: a sampler on another machine asks the BMC once a second for the whole queue; edges are
   matched afterwards. BMC power is coarse, so it suits long runs only.
 - `perf`: hardware counters, counted and never sampled, one group read per edge.
@@ -266,12 +284,13 @@ Phase 7. One experiment can span hosts, like the two-machine A/B tests.
 
 ### GPUs and devices
 
-Phase 8. Devices are setting objects like CPUs (`gpu0`). First GPUs, through NVML as root: power
-limit, locked clocks and persistence mode, with persistence applied first and restored last, since
-without it the power limit is lost when the last client exits. No call to read the locked clocks
-was found, so restore unlocks them: exact only if they were unlocked before. ECC and MIG modes
-are boot-only: detected and refused on mismatch. Other processes on the GPU, clock-event reasons
-and temperature go to the noise record.
+Phase 8. Devices are setting objects like CPUs (`gpu0/power`). Built: the GPU power limit and
+locked graphics clocks, through nvidia-smi as root ([why](#settings-and-root)). They need
+persistence mode on, since without it the power limit is lost when the last client exits; no
+call reads the locked clocks, so restore unlocks them: exact only if they were unlocked before.
+Planned: persistence mode as a setting, applied first and restored last; ECC and MIG modes as
+boot-only checks, refused on mismatch; other processes on the GPU, clock-event reasons and
+temperature in the noise record.
 
 ### Boot unit
 
@@ -289,10 +308,10 @@ Phases 2 to 4 are tested on a fake sysfs only; checking them on a real machine c
 | 2 | state engine (#2): the journal, `snapshot`, apply and `restore`; `minion serve` and `gru setup` since | done |
 | 3 | `minion run` (#4): `time` and `rapl` at the edges and a drift flag | done |
 | 4 | the queue and the gru connection (#9, #11), with `make e2e` (#12) | done |
-| 5 | measurement quality: the [tighter window](#tighter-window), [more settings](#more-settings), the [host profile](#host-profile-and-boot-only-checks), [isolation](#isolation), [meters and noise record](#meters-and-noise-record) and [queue features](#queue-features). Started: the noise record (#23), `cpu.freq` and `cpu.epp` (#24), the `cmd` meter (#25), the thermal wait (#27). | 2 profiles × 2 workloads × 10 reps run unattended with full provenance, `strace` shows no runner syscall inside a window but the wakeup that ends it, and the RQ2 overhead experiment has run; `host_baseline.sh` and `slot.sh` retire |
+| 5 | measurement quality: the [tighter window](#tighter-window), [more settings](#more-settings), the [host profile](#host-profile-and-boot-only-checks), [isolation](#isolation), [meters and noise record](#meters-and-noise-record) and [queue features](#queue-features). Started: the noise record (#23), `cpu.freq` and `cpu.epp` (#24), the `cmd` meter (#25), the thermal wait (#27), `cpu.uncore` and `rapl.limit`. | 2 profiles × 2 workloads × 10 reps run unattended with full provenance, `strace` shows no runner syscall inside a window but the wakeup that ends it, and the RQ2 overhead experiment has run; `host_baseline.sh` and `slot.sh` retire |
 | 6 | the [machine lock](#machine-lock-opt-in) | another account is refused and sees the message while the holder, root and an admin get in; the lock lifts at the end, after `kill -9` of the runner, at expiry and after a reboot; a broken PAM module or `allow.conf` leaves logins open |
 | 7 | [several machines](#several-machines) | a two-host queue runs with shared edges, and killing the leader or cutting its network leaves the follower restored within one lease |
-| 8 | [GPUs and devices](#gpus-and-devices) | GPU snapshots before and after a queue match, and ECC or MIG mismatches are refused |
+| 8 | [GPUs and devices](#gpus-and-devices). Started: the power limit and locked clocks. | GPU snapshots before and after a queue match, and ECC or MIG mismatches are refused |
 | 9 | the [boot unit](#boot-unit) | snapshots match after a reboot mid-queue |
 | 10 | RQ3 analysis: the A/A and injected modes, and the Python analysis over `run.json` | the detection rate against the number of runs is measured for two or more injected sizes, with and without the noise record |
 

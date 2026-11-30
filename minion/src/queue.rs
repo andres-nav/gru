@@ -556,6 +556,10 @@ fn resolve(
     profiles: &BTreeMap<String, State>,
     start: &State,
 ) -> BTreeMap<String, State> {
+    let profiles: BTreeMap<_, _> = profiles
+        .iter()
+        .map(|(n, p)| (n.clone(), settings::expand(sys, p)))
+        .collect();
     let mut base = State::new();
     for (id, values) in profiles.values().flatten() {
         for obj in values.keys() {
@@ -590,10 +594,13 @@ fn resolve(
         .collect()
 }
 
+/// Whether state has target's values, where they can be read back.
 fn matches(state: &Value, target: &State) -> bool {
-    target
-        .iter()
-        .all(|(id, values)| values.iter().all(|(obj, v)| state[id][obj] == *v))
+    target.iter().all(|(id, values)| {
+        let ok =
+            |(obj, v): (&String, &String)| state[id][obj] == *v || !settings::readable(id, obj);
+        values.iter().all(ok)
+    })
 }
 
 extern "C" fn on_signal(sig: i32) {

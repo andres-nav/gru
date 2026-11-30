@@ -4,7 +4,7 @@ Sets machine settings for a measurement, puts the originals back (also after a c
 command between meter reads, and runs whole queues of them. Design: [MINION.md](../docs/MINION.md).
 All times are UTC ([the rule](../docs/DESIGN.md#principles)); log lines start with the UTC time.
 
-It handles five settings, written in this order:
+It handles eight settings, written in this order:
 
 | setting | files | values |
 |---|---|---|
@@ -13,6 +13,14 @@ It handles five settings, written in this order:
 | `cpu.turbo` | `intel_pstate/no_turbo` (skipped if absent) | `0`, `1` |
 | `cpu.freq` | `cpufreq/policy*/scaling_{min,max}_freq`, as objects `policy0/min` and `policy0/max` | kHz within `cpuinfo_{min,max}_freq` |
 | `cpu.idle.disable` | `cpu*/cpuidle/state*/disable` | `0`, `1` |
+| `cpu.uncore` | `intel_uncore_frequency/*/{min,max}_freq_khz` of `package_NN_die_NN` and the TPMI domains `uncoreNN`, as objects `package_00_die_00/min`, `uncore03/max` | kHz in steps of 100 MHz, within `initial_{min,max}_freq_khz` |
+| `rapl.limit` | `class/powercap/intel-rapl:N/constraint_0_{power_limit_uw,time_window_us}`, the long-term limit of each zone named `package-N`, as objects `package-0/power` (µW) and `package-0/window` (µs) | power up to `constraint_0_max_power_uw` (the TDP); any window |
+| `gpu` | through `/usr/bin/nvidia-smi` (`-pl`, `-lgc`, `-rgc`), as objects `gpu0/power` (W) and `gpu0/clocks` (the locked graphics clock) | power as nvidia-smi shows it (`72.00`) within `power.{min,max}_limit`; clocks `default` (unlocked) or MHz within the supported graphics clocks |
+
+Paths are under `/sys/devices/system/cpu` unless they say otherwise. The psys (platform) RAPL
+zone, subzones and the MMIO copies are never objects: their limits cover more than one package.
+The uncore objects need the `intel_uncore_frequency` (or `_tpmi`) module loaded; minion loads no
+modules.
 
 What the kernel would refuse or override is refused up front:
 - `cpu.freq` keeps min ≤ max per policy: a profile that would leave min above max is refused, and
@@ -23,6 +31,20 @@ What the kernel would refuse or override is refused up front:
   refused, and a queue holds EPP at `performance` for such a profile when another profile sets it.
 - Turning turbo off clamps the max frequency (intel_pstate), so a profile with `no_turbo` 1 fails
   its read-back if another profile sets a higher `cpu.freq` max: set `cpu.freq` in it too.
+- `cpu.uncore` keeps min ≤ max per entry like `cpu.freq`, and writes package entries before the
+  domains, both ways. With TPMI a package entry's value goes to every domain of that package, and
+  a domain can't go beyond its package's last written value: a profile's package value counts as
+  its domains' too (queue.json's resolved profiles list them), and restore writes every saved
+  uncore value again, packages first, so the domains end where they were.
+- RAPL rounds a power limit to its power unit (often 1/8 W) and a window to its own steps
+  (2^Y·(1+F/4) time units), so a value it doesn't take exactly fails the read-back: use values a
+  snapshot shows. A limit the BIOS locked fails its write (`EACCES`).
+- `gpu` objects need persistence mode on (as nvidia-persistenced keeps it): without it the
+  driver drops the limit when its last client exits. No query shows locked clocks, so
+  `gpuN/clocks` always reads `default`; minion takes them as it last set them, and restore
+  unlocks them (`-rgc`), which is exact only if they were unlocked before. Every snapshot on a
+  host with `/usr/bin/nvidia-smi` runs it once, as the user before and after each run (outside
+  the window).
 
 ## Usage
 
@@ -55,7 +77,9 @@ Only `minion serve` writes settings, as root: one per queue (or per `restore`), 
 that says it runs, lines `apply PROFILE` and `restore`, each answered by `ok TEXT` or `error TEXT`.
 It reads only the pipe, `/sys` and the journal, and writes only `/sys` and the journal in
 `/var/lib/minion` (0711: anyone can see whether `journal.jsonl` exists, so whether a journal is
-open, but can't list or read it). It takes the journal lock at its first request and holds it to
+open, but can't list or read it). For GPU objects it runs `/usr/bin/nvidia-smi`, only if root
+owns it and nobody else can write it, in `/` with an empty environment, with numbers checked
+against the GPU's own limits; it kills that nvidia-smi, and nothing else, if it takes over 30 s. It takes the journal lock at its first request and holds it to
 its end; when the pipe closes (its queue ended or died, also by `kill -9`) it restores and exits. Between requests it blocks on the pipe, so it never wakes during
 a run, and it never kills anything. sudo runs in its own process group, so a stop signal to the
 queue doesn't reach serve.
@@ -238,11 +262,15 @@ else changed since the last apply keeps its earlier value, so restore keeps thei
 `restored` the journal moves to `done/<YYYYMMDDTHHMMSS.nnnnnnnnnZ>.jsonl`. `restore` puts back
 every saved value except objects that differ from both the saved and the last applied value:
 someone else changed those, so they are kept and reported. After a crash between `apply` and
-`applied`, every object is restored. Restoring twice is harmless.
+`applied`, every object is restored. Restoring twice is harmless. What can't be read back (locked
+GPU clocks) counts as the last `applied` line has it, or as changed after such a crash, so restore
+unlocks it.
 
 ## Test
 
 `make test` runs `cargo test` (on a fake sysfs and powercap tree; one test reads the real /sys) and
 clippy. `--sysfs DIR`, `--state-dir DIR`, `--lock FILE` and `--lib DIR` (where the root copies
-are) point minion at a test tree; they are refused as root, and serve gets them too. The unit
+are) point minion at a test tree; they are refused as root, and serve gets them too. nvidia-smi
+is `usr/bin/nvidia-smi` beside the sysfs root (`/usr/bin/nvidia-smi` for `/sys`), so a test tree
+gets [test/nvidia-smi](../test/nvidia-smi), a stand-in for the calls minion makes. The unit
 tests run serve on a thread; `make e2e` runs it through a sudo stand-in.
