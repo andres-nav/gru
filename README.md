@@ -4,8 +4,9 @@ Two tools for running builds, tests and experiments on other machines. **gru**, 
 runs a repo's own tasks (`make test`, a benchmark) here or on an ssh host: it syncs the changed
 files, runs each task as a job that survives disconnects, and fetches the results. **minion**, on
 the host, makes experiments repeatable: it sets the machine's state (CPU governor, turbo, idle
-states), reads the meters (time, RAPL energy) around each run, and puts the settings back after,
-also after a crash. gru carries minion to the host, so you install only gru.
+states, uncore frequency, RAPL and GPU power limits), reads the meters (time, RAPL energy) around
+each run, and puts the settings back after, also after a crash. gru carries minion to the host,
+so you install only gru.
 
 ## Install
 

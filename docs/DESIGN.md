@@ -16,7 +16,7 @@ Sources and related tools: [RESEARCH.md](RESEARCH.md).
 gru is a user-level CLI with no dependencies: a host needs only a POSIX shell, and gru uploads its
 own static agent. It works for any repo and any host, measured or not.
 
-minion needs what gru must not: root for machine settings, later NVML (a C library), and control
+minion needs what gru must not: root for machine settings (GPUs through nvidia-smi), and control
 over every wakeup on the host. Rust has no runtime threads or garbage collector, while an idle Go
 program still wakes every minute or two ([RESEARCH.md](RESEARCH.md#2-linux-mechanisms)). Kept
 apart, gru stays small. gru ships minion's static Linux builds and is the only way to a host:
@@ -54,7 +54,7 @@ or tmux, minus the hooks. The config snippet: [minion/README.md](../minion/READM
   ([journal](MINION.md#journal)). Reboots are covered once the boot unit exists.
 - **Any experiment.** A workload is any command and meters are plugins.
 - **Several machines and devices.** gru drives any number of hosts; experiments across hosts and
-  GPU settings are [planned](MINION.md#planned).
+  more GPU settings are [planned](MINION.md#planned).
 - **All times UTC.** Experiments span machines and time zones, so local time is never used.
   Machine fields are epoch seconds or nanoseconds, and minion gives every wall-clock epoch an ISO
   8601 `*_utc` twin (`2026-11-23T14:25:01Z`); monotonic times have none. Ids, dirs and file names

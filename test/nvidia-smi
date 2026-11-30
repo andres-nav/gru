@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for nvidia-smi in the tests, for the calls minion makes. The GPUs are
+# the dirs in gpus/ beside this file, each with persistence, power, min, max,
+# clocks (the supported graphics clocks) and locked; every call is logged to
+# calls, after HOME, which minion clears ("-" when unset).
+d=${0%/*}
+echo "${HOME:--} $*" >> "$d/calls"
+g=$d/gpus/$2
+case $* in
+  "--query-gpu=index,persistence_mode,power.limit,power.min_limit,power.max_limit --format=csv,noheader,nounits")
+    for g in "$d"/gpus/*; do
+      echo "${g##*/}, $(cat "$g/persistence"), $(cat "$g/power"), $(cat "$g/min"), $(cat "$g/max")"
+    done ;;
+  "-i $2 --query-supported-clocks=graphics --format=csv,noheader,nounits") cat "$g/clocks" ;;
+  "-i $2 -pl $4") printf '%.2f\n' "$4" > "$g/power" && echo "Power limit for GPU $2 was set to $4 W." ;;
+  "-i $2 -lgc $4") echo "$4" > "$g/locked" && echo "GPU clocks set to \"($4)\" for GPU $2" ;;
+  "-i $2 -rgc") echo default > "$g/locked" && echo "All done." ;;
+  *) echo "nvidia-smi stand-in: unknown call: $*" >&2; exit 2 ;;
+esac
