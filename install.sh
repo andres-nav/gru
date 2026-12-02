@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs gru from its latest release, or --version vX.Y.Z, into --prefix DIR (~/.local):
-#   curl -fsSL https://raw.githubusercontent.com/andres-nav/minion/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/andres-nav/minion/main/install.sh | sh -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/andres-nav/gru/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/andres-nav/gru/main/install.sh | sh -s -- --version v0.1.4
 # gru upgrade updates it later. GRU_RELEASES overrides the release API, for tests.
 set -eu
 release=latest prefix=$HOME/.local
@@ -22,7 +22,7 @@ esac
 a=gru-$os-$arch.tar.gz
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
-curl -fsSL "${GRU_RELEASES:-https://api.github.com/repos/andres-nav/minion/releases}/$release" |
+curl -fsSL "${GRU_RELEASES:-https://api.github.com/repos/andres-nav/gru/releases}/$release" |
   tr , '\n' | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p' > "$t/urls"
 for f in "$a" checksums.txt; do
   u=$(grep "/$f\$" "$t/urls") || { echo "install.sh: the release has no $f" >&2 && exit 1; }
@@ -30,7 +30,7 @@ for f in "$a" checksums.txt; do
 done
 sum=sha256sum
 command -v sha256sum > /dev/null || sum='shasum -a 256'
-(cd "$t" && grep " $a\$" checksums.txt | $sum -c > /dev/null) ||
+(cd "$t" && grep " $a\$" checksums.txt > "$a.sha256" && $sum -c "$a.sha256" > /dev/null) ||
   { echo "install.sh: $a doesn't match the release's checksums.txt" >&2 && exit 1; }
 mkdir "$t/gru" && tar -xzf "$t/$a" -C "$t/gru"
 "$t/gru/gru" install --prefix "$prefix"
