@@ -22,7 +22,7 @@ import (
 )
 
 // releases is gru's releases in GitHub's API; GRU_RELEASES overrides it.
-const releases = "https://api.github.com/repos/andres-nav/minion/releases"
+const releases = "https://api.github.com/repos/andres-nav/gru/releases"
 
 // cmdInstall installs gru from the directory of this executable: a build's
 // gru/bin or an extracted release.
