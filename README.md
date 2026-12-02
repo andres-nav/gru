@@ -1,4 +1,6 @@
-# minion
+# gru
+
+![Gru and the minions, from Despicable Me](https://www.disappointmentmedia.com/uploads/4/7/9/1/47919861/published/gru-and-minions.jpg?1596223831)
 
 Two tools for running builds, tests and experiments on other machines. **gru**, on your laptop,
 runs a repo's own tasks (`make test`, a benchmark) here or on an ssh host: it syncs the changed
@@ -11,15 +13,15 @@ so you install only gru.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/andres-nav/minion/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/andres-nav/gru/main/install.sh | sh
 gru upgrade         # later: the latest release, with its skill
 ```
 
 This puts gru in `~/.local/bin`, its Linux agents and minion in `~/.local/libexec/gru`, and its
 AI skill in `~/.claude/skills/gru` if `~/.claude` exists. To choose the version or the dir, end
-the first line with `| sh -s -- --version v0.2.0 --prefix DIR`. For Linux and macOS; a host
-needs only a POSIX shell. From a checkout, `make install` installs what you built in the same
-places.
+the first line with `| sh -s -- --version v0.1.4 --prefix DIR`. For Linux and macOS; a host
+needs Linux on x86_64 or arm64, with a POSIX shell and coreutils. From a checkout, `make install`
+installs what you built in the same places.
 
 ## Quick start
 
@@ -58,12 +60,16 @@ gru fetch              # copy its results/ here
 ```
 
 `--host localhost` runs a task on this machine; `gru doctor` checks the config and the hosts.
+`gru run` sends only the new and changed files that git doesn't ignore, and deletes nothing on the
+host: after deleting or renaming files, run `gru sync --delete`.
 
 ## Energy experiments
 
 A queue file lists machine settings (profiles) and workloads; minion runs every pair `reps`
 times, in a shuffled order, and reads time and energy around each run. `gru minion snapshot
---host box` prints the settings a profile can change.
+--host box` prints the settings a profile can change. A profile sets each object by name:
+`policy0` is one cpufreq policy, on x86 usually CPU 0 alone, so list every `policyN` the snapshot
+shows to set the whole machine.
 
 ```json
 {
@@ -101,7 +107,9 @@ gru fetch                                  # when it's done
 
 Each queue writes a new dir, `results/energy/governor-20261125T101500Z/`: the queue, its plan,
 its events and one `run.json` per run, with the times and joules. Every time and name is in UTC.
-More: [minion/README.md](minion/README.md).
+minion reads the meters as you, not as root, and `energy_uj` is root-only by default: it then
+counts through perf, which needs `kernel.perf_event_paranoid` 0 or less (or `CAP_PERFMON`) on the
+host, or run.json lists the zones as `unreadable`. More: [minion/README.md](minion/README.md).
 
 ## Develop
 
@@ -109,15 +117,15 @@ More: [minion/README.md](minion/README.md).
 nix develop         # Go and Rust, from flake.nix
 make build          # gru, its Linux agents, minion's static Linux builds and the skill, in gru/bin
 make dist           # the release archives, in dist/
-make test           # go test + vet, cargo test + clippy
+make test           # go test + vet, cargo test + clippy (Linux)
 make e2e            # gru + minion end to end on this machine, with no ssh or root (Linux)
 ```
 
-Inside `gru/`, `go build .` and `go test ./...` also work (the version is then "dev"), and so do
-`cargo build` and `cargo test` inside `minion/`. Without nix, minion's builds need `rustup target
-add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`. [test/e2e.sh](test/e2e.sh) stands in
-for ssh and sudo and gives minion a fake sysfs, so it can't cover real RAPL and cpufreq writes,
-sudo or ssh: test those on a real host. CI runs `make test e2e dist` on every pull request; a `v*`
+Inside `gru/`, `go build .` and `go test ./...` also work (the version is then "dev"), and on
+Linux so do `cargo build` and `cargo test` inside `minion/`. Without nix, minion's builds need
+`rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`. [test/e2e.sh](test/e2e.sh)
+stands in for ssh, sudo and nvidia-smi and gives minion a fake sysfs, so it can't cover real sysfs
+and GPU writes, sudo or ssh: test those on a real host. CI runs `make test e2e dist` on every pull request; a `v*`
 tag releases the archives that install.sh and `gru upgrade` use.
 
 ## Docs
